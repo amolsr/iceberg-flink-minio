@@ -1,0 +1,111 @@
+version: "3.8"
+
+services:
+  jobmanager:
+    image: apache/flink:1.17.2-java11
+    container_name: jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - FLINK_PROPERTIES=classloader.resolve-order:parent-first
+    volumes:
+      - ./jars:/opt/flink/usrlib
+    networks:
+      - flink-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  taskmanager:
+    image: apache/flink:1.17.2-java11
+    container_name: taskmanager
+    command: taskmanager
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - TASK_MANAGER_NUMBER_OF_TASK_SLOTS=2
+      - FLINK_PROPERTIES=classloader.resolve-order:parent-first
+    volumes:
+      - ./jars:/opt/flink/usrlib
+    networks:
+      - flink-net
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "taskmanager"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  sql-client:
+    image: apache/flink:1.17.2-java11
+    container_name: sql-client
+    command: >
+      bash -c "
+      echo 'Waiting for Flink cluster to be ready...' &&
+      while ! curl -s http://jobmanager:8081 > /dev/null; do
+        sleep 5
+      done &&
+      echo 'Flink cluster is ready!' &&
+      tail -f /dev/null
+      "
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+      taskmanager:
+        condition: service_healthy
+    environment:
+      - FLINK_PROPERTIES=classloader.resolve-order:parent-first
+    volumes:
+      - ./jars:/opt/flink/usrlib
+    networks:
+      - flink-net
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio_data:/data
+    networks:
+      - flink-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  mc:
+    image: minio/mc:latest
+    container_name: mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      echo 'Waiting for MinIO to be ready...' &&
+      sleep 10 &&
+      mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb local/iceberg-warehouse || true &&
+      echo 'MinIO bucket setup complete!' &&
+      tail -f /dev/null
+      "
+    networks:
+      - flink-net
+
+volumes:
+  minio_data:
+
+networks:
+  flink-net:
+    driver: bridge
